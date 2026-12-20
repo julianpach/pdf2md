@@ -1,0 +1,5 @@
+pymupdf4llm==2.3
+tiktoken>=0.8
+tkinterdnd2>=0.4
+rapidocr_onnxruntime>=1.2
+pyinstaller>=6.10

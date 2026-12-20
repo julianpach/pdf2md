@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Build output
+build/
+dist/
+*.zip
+
+# Generated / downloaded at build time (see build.ps1)
+assets/tiktoken/
+tessdata/
+tests/samples/
+
+# Local settings
+pdf2md_settings.json
