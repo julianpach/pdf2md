@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -168,6 +169,65 @@ def _drain_parser_messages() -> list[str]:
     return msgs
 
 
+# Characters that break a Markdown link target, plus "%" so decoding is unambiguous.
+# Accents are left alone: they work as they are and encoding them wastes tokens.
+_LINK_UNSAFE_RE = re.compile(r"""[\s%()\[\]<>#?"'`*\\]""")
+_MAX_IMAGE_PATH = 250  # Windows rejects paths of 260 characters or more
+
+
+def _link_quote(name: str) -> str:
+    return _LINK_UNSAFE_RE.sub(lambda m: urllib.parse.quote(m.group(0)), name)
+
+
+class _ImageFiles:
+    """Decides where the library saves each image and how the Markdown links to it.
+
+    pymupdf4llm (utils.md_path) replaces spaces, parentheses, brackets and long dashes
+    in the WHOLE path, not only in the link, so it writes to a folder that does not
+    exist. While `redirect` is active, images go to the real folder and the text gets a
+    placeholder, which `link` turns into the final link once the cleanup is done.
+    Placeholders have no digits: the running-header detector ignores digits, so numbered
+    image names look like a repeated line and their links would be deleted.
+    """
+
+    def __init__(self, folder: Path):
+        self.folder = folder
+        self.names: list[str] = []
+
+    @staticmethod
+    def _placeholder(n: int) -> str:
+        letters = str(n).translate(str.maketrans("0123456789", "abcdefghij"))
+        return f"pdfmdimage-{letters}-end"
+
+    def _md_path(self, _folder: str, filename: str) -> tuple[str, str]:
+        name = Path(filename).name
+        path = self.folder / name
+        if len(str(path.absolute())) > _MAX_IMAGE_PATH:
+            # Drop the PDF name (the folder already has it): "0001-02.png"
+            name = "-".join(name.rsplit("-", 2)[-2:])
+            path = self.folder / name
+        self.names.append(name)
+        return self._placeholder(len(self.names) - 1), str(path)
+
+    @contextlib.contextmanager
+    def redirect(self):
+        original = _dl.utils.md_path
+        _dl.utils.md_path = self._md_path
+        try:
+            yield
+        finally:
+            _dl.utils.md_path = original
+
+    def link(self, text: str) -> str:
+        for n, name in enumerate(self.names):
+            text = text.replace(self._placeholder(n), f"{_link_quote(self.folder.name)}/{_link_quote(name)}")
+        return text
+
+    def remove_if_empty(self) -> None:
+        with contextlib.suppress(OSError):  # not empty, or in use
+            self.folder.rmdir()
+
+
 def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = None) -> Result:
     """Convert one PDF. out_dir is only needed for images='files'."""
     src = Path(pdf_path)
@@ -178,6 +238,7 @@ def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = N
     except Exception as e:
         res.error = f"No se pudo abrir: {e}"
         return res
+    images: _ImageFiles | None = None
     try:
         if doc.needs_pass:
             res.error = "PDF protegido con contraseña"
@@ -207,18 +268,18 @@ def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = N
             kwargs["ocr_language"] = ocr_lang
             if ocr_fn is not None:
                 kwargs["ocr_function"] = ocr_fn
-        img_dir = None
         if opts.images == "files":
             base = out_dir or src.parent
             img_dir = base / f"{src.stem}_img"
             img_dir.mkdir(parents=True, exist_ok=True)
+            images = _ImageFiles(img_dir)
             kwargs.update(write_images=True, image_path=str(img_dir), image_format="png", dpi=150)
 
         _drain_parser_messages()
         _MUPDF_MSGS.seek(0)
         _MUPDF_MSGS.truncate(0)
         captured = io.StringIO()  # the library prints diagnostics to stdout
-        with contextlib.redirect_stdout(captured):
+        with contextlib.redirect_stdout(captured), images.redirect() if images else contextlib.nullcontext():
             chunks = pymupdf4llm.to_markdown(doc, **kwargs)
         msgs = _drain_parser_messages() + captured.getvalue().splitlines() + _MUPDF_MSGS.getvalue().splitlines()
         _MUPDF_MSGS.seek(0)
@@ -243,11 +304,8 @@ def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = N
             parts.append(text)
         body = cleanup.finalize("\n\n".join(parts), opts.cleanup)
 
-        if img_dir is not None:
-            body = body.replace(str(img_dir).replace("\\", "/") + "/", f"{img_dir.name}/")
-            body = body.replace(str(img_dir) + os.sep, f"{img_dir.name}/")
-            if not any(img_dir.iterdir()):
-                img_dir.rmdir()
+        if images:
+            body = images.link(body)
 
         if not body.strip():
             res.notes.append("Sin texto extraído (¿PDF escaneado? Activa OCR).")
@@ -270,6 +328,8 @@ def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = N
         res.error = f"{type(e).__name__}: {e}"
     finally:
         doc.close()
+        if images:
+            images.remove_if_empty()
         res.seconds = time.perf_counter() - t0
     return res
 

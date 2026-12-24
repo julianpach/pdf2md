@@ -157,6 +157,8 @@ rutas de más de 260 caracteres.
 .\build.ps1
 ```
 
+Pruebas (`tests/test_images.py`): `.\.venv\Scripts\python -m unittest discover tests`.
+
 El script crea un entorno virtual, instala `requirements.txt`, compila con PyInstaller y genera
 `dist\PDF2MD-portable-win64.zip`.
 
