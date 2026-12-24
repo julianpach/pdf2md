@@ -128,7 +128,11 @@ carpeta `tessdata` que está junto a `PDF2MD.exe`. **Para otros idiomas**, copia
 (repositorio oficial `tesseract-ocr/tessdata_fast` en GitHub) y escribe su código en *Idioma OCR*, por
 ejemplo `spa+por`. Si ya tienes Tesseract instalado y la variable `TESSDATA_PREFIX` definida, se usa esa.
 
-Las tablas de documentos escaneados pueden perder celdas. Revisa las tablas importantes contra el original.
+Si un escaneo trae su propia capa de texto y además un sello digital visible (por ejemplo, «Downloaded
+from…»), se aprovecha esa capa en vez de repetir el OCR. Con `--ocr force` se repite siempre.
+
+En los escaneos, cada página es una sola imagen, así que `--images files` puede recortar mal las figuras u
+omitir algunas. Las tablas de documentos escaneados pueden perder celdas. Revisa las tablas importantes contra el original.
 
 ## Integración con agentes
 
@@ -157,7 +161,7 @@ rutas de más de 260 caracteres.
 .\build.ps1
 ```
 
-Pruebas (`tests/test_images.py`): `.\.venv\Scripts\python -m unittest discover tests`.
+Pruebas: `.\.venv\Scripts\python -m unittest discover tests`.
 
 El script crea un entorno virtual, instala `requirements.txt`, compila con PyInstaller y genera
 `dist\PDF2MD-portable-win64.zip`.

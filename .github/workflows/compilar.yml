@@ -22,6 +22,11 @@ jobs:
       - name: Probar el paquete compilado
         run: .venv\Scripts\python tests\smoke_exe.py dist\PDF2MD
         shell: pwsh
+      - name: Pruebas de OCR con los datos de Tesseract
+        run: .venv\Scripts\python -m unittest discover tests -v
+        shell: pwsh
+        env:
+          TESSDATA_PREFIX: ${{ github.workspace }}\dist\PDF2MD\tessdata
       - uses: actions/upload-artifact@v4
         with:
           name: PDF2MD-portable-win64

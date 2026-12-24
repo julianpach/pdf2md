@@ -228,6 +228,60 @@ class _ImageFiles:
             self.folder.rmdir()
 
 
+_PAINTED = pymupdf.mupdf.FZ_STEXT_FILLED | pymupdf.mupdf.FZ_STEXT_STROKED
+
+
+def _stamped_scan(page: pymupdf.Page) -> str:
+    """Detect a scan that also carries a little visible text, such as a download stamp.
+
+    By default pymupdf4llm drops all invisible text from a page that has any visible
+    text. The text of a scan is invisible (both the layer the PDF may bring and the one
+    Tesseract adds), so a stamp was enough to lose the whole page.
+    Returns "layer" (the PDF brings its own text layer), "image" (it does not), or "".
+    """
+    area = abs(page.rect)
+    covered = sum(abs(pymupdf.Rect(i["bbox"]) & page.rect) for i in page.get_image_info())
+    if not area or covered / area < 0.6:
+        return ""
+    visible = hidden = 0
+    for block in page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
+        for line in block.get("lines", ()):
+            for span in line["spans"]:
+                n = len(span["text"].strip())
+                if span["alpha"] and span["char_flags"] & _PAINTED:
+                    visible += n
+                else:
+                    hidden += n
+    if not visible:
+        return ""  # the library already handles plain scans
+    if hidden >= 100 and hidden > 3 * visible:
+        return "layer"
+    return "image" if visible < 300 else ""
+
+
+def _to_chunks(doc: pymupdf.Document, page_list: list[int], opts: Options, kwargs: dict) -> tuple[list[dict], int]:
+    """Run the library with the right text policy for each page.
+
+    Returns the page chunks in order and the number of pages whose own layer was used.
+    """
+    groups: dict[str, list[int]] = {}
+    for pno in page_list:
+        kind = _stamped_scan(doc[pno])
+        if kind == "layer" and opts.ocr == "force":
+            kind = "image"  # the user asked to redo the OCR
+        groups.setdefault(kind, []).append(pno)
+    by_page: dict[int, dict] = {}
+    for kind, pnos in groups.items():
+        extra: dict = {}
+        if kind:
+            extra["invisible_text"] = "KEEP"
+        if kind == "layer":
+            extra.update(use_ocr=False, force_ocr=False)
+        chunks = pymupdf4llm.to_markdown(doc, **{**kwargs, "pages": pnos, **extra})
+        by_page.update(zip(pnos, chunks, strict=True))
+    return [by_page[pno] for pno in page_list], len(groups.get("layer", ()))
+
+
 def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = None) -> Result:
     """Convert one PDF. out_dir is only needed for images='files'."""
     src = Path(pdf_path)
@@ -248,12 +302,11 @@ def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = N
         res.pages = len(page_list)
 
         # Baseline: naive text extraction + Claude's per-page image cost.
-        raw_text = "".join(doc[i].get_text() for i in page_list)
-        res.tokens_text = tokens.count(raw_text)
+        raw_pages = [doc[i].get_text() for i in page_list]
+        res.tokens_text = tokens.count("".join(raw_pages))
         res.tokens_pdf_est = res.tokens_text + res.pages * tokens.PDF_IMAGE_TOKENS_PER_PAGE
 
         kwargs = dict(
-            pages=page_list,
             page_chunks=True,
             header=opts.keep_headers,
             footer=opts.keep_headers,
@@ -280,7 +333,7 @@ def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = N
         _MUPDF_MSGS.truncate(0)
         captured = io.StringIO()  # the library prints diagnostics to stdout
         with contextlib.redirect_stdout(captured), images.redirect() if images else contextlib.nullcontext():
-            chunks = pymupdf4llm.to_markdown(doc, **kwargs)
+            chunks, layer_pages = _to_chunks(doc, page_list, opts, kwargs)
         msgs = _drain_parser_messages() + captured.getvalue().splitlines() + _MUPDF_MSGS.getvalue().splitlines()
         _MUPDF_MSGS.seek(0)
         _MUPDF_MSGS.truncate(0)
@@ -288,10 +341,19 @@ def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = N
         if ocr_pages:
             engine = next((m.split("Using ", 1)[1].split(" for")[0] for m in msgs if m.startswith("Using ")), engine_name)
             res.notes.append(f"OCR aplicado en {ocr_pages} página(s) con {engine}.")
+        if layer_pages:
+            res.notes.append(f"Texto tomado del OCR que ya traía el PDF en {layer_pages} página(s) escaneada(s).")
         if any("No OCR engine available" in m for m in msgs):
             res.notes.append("Páginas escaneadas sin motor OCR disponible: texto omitido.")
 
         page_texts = [c["text"] for c in chunks]
+        lost = [
+            str(pno + 1)
+            for pno, raw, text in zip(page_list, raw_pages, page_texts)
+            if len(raw) >= 500 and len(text) < 0.2 * len(raw)
+        ]
+        if lost:
+            res.notes.append(f"Posible pérdida de texto en página(s) {', '.join(lost)}: compáralas con el PDF.")
         running = set()
         if not opts.keep_headers and opts.cleanup != "none":
             running = cleanup.find_running_lines(page_texts)
