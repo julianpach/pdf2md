@@ -1,0 +1,31 @@
+name: Compilar ejecutable
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: .\build.ps1
+        shell: pwsh
+      - name: Probar el paquete compilado
+        run: .venv\Scripts\python tests\smoke_exe.py dist\PDF2MD
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PDF2MD-portable-win64
+          path: dist/PDF2MD-portable-win64.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
