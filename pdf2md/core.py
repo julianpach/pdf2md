@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -168,6 +169,119 @@ def _drain_parser_messages() -> list[str]:
     return msgs
 
 
+# Characters that break a Markdown link target, plus "%" so decoding is unambiguous.
+# Accents are left alone: they work as they are and encoding them wastes tokens.
+_LINK_UNSAFE_RE = re.compile(r"""[\s%()\[\]<>#?"'`*\\]""")
+_MAX_IMAGE_PATH = 250  # Windows rejects paths of 260 characters or more
+
+
+def _link_quote(name: str) -> str:
+    return _LINK_UNSAFE_RE.sub(lambda m: urllib.parse.quote(m.group(0)), name)
+
+
+class _ImageFiles:
+    """Decides where the library saves each image and how the Markdown links to it.
+
+    pymupdf4llm (utils.md_path) replaces spaces, parentheses, brackets and long dashes
+    in the WHOLE path, not only in the link, so it writes to a folder that does not
+    exist. While `redirect` is active, images go to the real folder and the text gets a
+    placeholder, which `link` turns into the final link once the cleanup is done.
+    Placeholders have no digits: the running-header detector ignores digits, so numbered
+    image names look like a repeated line and their links would be deleted.
+    """
+
+    def __init__(self, folder: Path):
+        self.folder = folder
+        self.names: list[str] = []
+
+    @staticmethod
+    def _placeholder(n: int) -> str:
+        letters = str(n).translate(str.maketrans("0123456789", "abcdefghij"))
+        return f"pdfmdimage-{letters}-end"
+
+    def _md_path(self, _folder: str, filename: str) -> tuple[str, str]:
+        name = Path(filename).name
+        path = self.folder / name
+        if len(str(path.absolute())) > _MAX_IMAGE_PATH:
+            # Drop the PDF name (the folder already has it): "0001-02.png"
+            name = "-".join(name.rsplit("-", 2)[-2:])
+            path = self.folder / name
+        self.names.append(name)
+        return self._placeholder(len(self.names) - 1), str(path)
+
+    @contextlib.contextmanager
+    def redirect(self):
+        original = _dl.utils.md_path
+        _dl.utils.md_path = self._md_path
+        try:
+            yield
+        finally:
+            _dl.utils.md_path = original
+
+    def link(self, text: str) -> str:
+        for n, name in enumerate(self.names):
+            text = text.replace(self._placeholder(n), f"{_link_quote(self.folder.name)}/{_link_quote(name)}")
+        return text
+
+    def remove_if_empty(self) -> None:
+        with contextlib.suppress(OSError):  # not empty, or in use
+            self.folder.rmdir()
+
+
+_PAINTED = pymupdf.mupdf.FZ_STEXT_FILLED | pymupdf.mupdf.FZ_STEXT_STROKED
+
+
+def _stamped_scan(page: pymupdf.Page) -> str:
+    """Detect a scan that also carries a little visible text, such as a download stamp.
+
+    By default pymupdf4llm drops all invisible text from a page that has any visible
+    text. The text of a scan is invisible (both the layer the PDF may bring and the one
+    Tesseract adds), so a stamp was enough to lose the whole page.
+    Returns "layer" (the PDF brings its own text layer), "image" (it does not), or "".
+    """
+    area = abs(page.rect)
+    covered = sum(abs(pymupdf.Rect(i["bbox"]) & page.rect) for i in page.get_image_info())
+    if not area or covered / area < 0.6:
+        return ""
+    visible = hidden = 0
+    for block in page.get_text("dict", flags=pymupdf.TEXTFLAGS_TEXT)["blocks"]:
+        for line in block.get("lines", ()):
+            for span in line["spans"]:
+                n = len(span["text"].strip())
+                if span["alpha"] and span["char_flags"] & _PAINTED:
+                    visible += n
+                else:
+                    hidden += n
+    if not visible:
+        return ""  # the library already handles plain scans
+    if hidden >= 100 and hidden > 3 * visible:
+        return "layer"
+    return "image" if visible < 300 else ""
+
+
+def _to_chunks(doc: pymupdf.Document, page_list: list[int], opts: Options, kwargs: dict) -> tuple[list[dict], int]:
+    """Run the library with the right text policy for each page.
+
+    Returns the page chunks in order and the number of pages whose own layer was used.
+    """
+    groups: dict[str, list[int]] = {}
+    for pno in page_list:
+        kind = _stamped_scan(doc[pno])
+        if kind == "layer" and opts.ocr == "force":
+            kind = "image"  # the user asked to redo the OCR
+        groups.setdefault(kind, []).append(pno)
+    by_page: dict[int, dict] = {}
+    for kind, pnos in groups.items():
+        extra: dict = {}
+        if kind:
+            extra["invisible_text"] = "KEEP"
+        if kind == "layer":
+            extra.update(use_ocr=False, force_ocr=False)
+        chunks = pymupdf4llm.to_markdown(doc, **{**kwargs, "pages": pnos, **extra})
+        by_page.update(zip(pnos, chunks, strict=True))
+    return [by_page[pno] for pno in page_list], len(groups.get("layer", ()))
+
+
 def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = None) -> Result:
     """Convert one PDF. out_dir is only needed for images='files'."""
     src = Path(pdf_path)
@@ -178,6 +292,7 @@ def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = N
     except Exception as e:
         res.error = f"No se pudo abrir: {e}"
         return res
+    images: _ImageFiles | None = None
     try:
         if doc.needs_pass:
             res.error = "PDF protegido con contraseña"
@@ -187,12 +302,11 @@ def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = N
         res.pages = len(page_list)
 
         # Baseline: naive text extraction + Claude's per-page image cost.
-        raw_text = "".join(doc[i].get_text() for i in page_list)
-        res.tokens_text = tokens.count(raw_text)
+        raw_pages = [doc[i].get_text() for i in page_list]
+        res.tokens_text = tokens.count("".join(raw_pages))
         res.tokens_pdf_est = res.tokens_text + res.pages * tokens.PDF_IMAGE_TOKENS_PER_PAGE
 
         kwargs = dict(
-            pages=page_list,
             page_chunks=True,
             header=opts.keep_headers,
             footer=opts.keep_headers,
@@ -207,19 +321,19 @@ def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = N
             kwargs["ocr_language"] = ocr_lang
             if ocr_fn is not None:
                 kwargs["ocr_function"] = ocr_fn
-        img_dir = None
         if opts.images == "files":
             base = out_dir or src.parent
             img_dir = base / f"{src.stem}_img"
             img_dir.mkdir(parents=True, exist_ok=True)
+            images = _ImageFiles(img_dir)
             kwargs.update(write_images=True, image_path=str(img_dir), image_format="png", dpi=150)
 
         _drain_parser_messages()
         _MUPDF_MSGS.seek(0)
         _MUPDF_MSGS.truncate(0)
         captured = io.StringIO()  # the library prints diagnostics to stdout
-        with contextlib.redirect_stdout(captured):
-            chunks = pymupdf4llm.to_markdown(doc, **kwargs)
+        with contextlib.redirect_stdout(captured), images.redirect() if images else contextlib.nullcontext():
+            chunks, layer_pages = _to_chunks(doc, page_list, opts, kwargs)
         msgs = _drain_parser_messages() + captured.getvalue().splitlines() + _MUPDF_MSGS.getvalue().splitlines()
         _MUPDF_MSGS.seek(0)
         _MUPDF_MSGS.truncate(0)
@@ -227,10 +341,19 @@ def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = N
         if ocr_pages:
             engine = next((m.split("Using ", 1)[1].split(" for")[0] for m in msgs if m.startswith("Using ")), engine_name)
             res.notes.append(f"OCR aplicado en {ocr_pages} página(s) con {engine}.")
+        if layer_pages:
+            res.notes.append(f"Texto tomado del OCR que ya traía el PDF en {layer_pages} página(s) escaneada(s).")
         if any("No OCR engine available" in m for m in msgs):
             res.notes.append("Páginas escaneadas sin motor OCR disponible: texto omitido.")
 
         page_texts = [c["text"] for c in chunks]
+        lost = [
+            str(pno + 1)
+            for pno, raw, text in zip(page_list, raw_pages, page_texts)
+            if len(raw) >= 500 and len(text) < 0.2 * len(raw)
+        ]
+        if lost:
+            res.notes.append(f"Posible pérdida de texto en página(s) {', '.join(lost)}: compáralas con el PDF.")
         running = set()
         if not opts.keep_headers and opts.cleanup != "none":
             running = cleanup.find_running_lines(page_texts)
@@ -243,11 +366,8 @@ def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = N
             parts.append(text)
         body = cleanup.finalize("\n\n".join(parts), opts.cleanup)
 
-        if img_dir is not None:
-            body = body.replace(str(img_dir).replace("\\", "/") + "/", f"{img_dir.name}/")
-            body = body.replace(str(img_dir) + os.sep, f"{img_dir.name}/")
-            if not any(img_dir.iterdir()):
-                img_dir.rmdir()
+        if images:
+            body = images.link(body)
 
         if not body.strip():
             res.notes.append("Sin texto extraído (¿PDF escaneado? Activa OCR).")
@@ -270,6 +390,8 @@ def convert(pdf_path: str | os.PathLike, opts: Options, out_dir: Path | None = N
         res.error = f"{type(e).__name__}: {e}"
     finally:
         doc.close()
+        if images:
+            images.remove_if_empty()
         res.seconds = time.perf_counter() - t0
     return res
 

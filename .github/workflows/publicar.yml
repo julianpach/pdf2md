@@ -1,0 +1,39 @@
+name: Publicar versión
+# Publica el paquete ya compilado y probado por «Compilar ejecutable», sin recompilarlo.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Etiqueta, p. ej. v1.0.1"
+        required: true
+      run_id:
+        description: "Número de la ejecución de «Compilar ejecutable» que se publica"
+        required: true
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      RUN_ID: ${{ inputs.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Comprobar que el paquete corresponde a este código
+        run: |
+          grep -qxF "__version__ = \"${TAG#v}\"" pdf2md/__init__.py
+          sha=$(gh run view "$RUN_ID" --json headSha,conclusion --jq 'select(.conclusion == "success") | .headSha')
+          git fetch -q origin "$sha"
+          git diff --exit-code "$sha" HEAD -- pdf2md assets run_gui.py run_cli.py pdf2md.spec build.ps1 requirements.txt README.md
+      - run: gh run download "$RUN_ID" --name PDF2MD-portable-win64 --dir paquete
+      - name: Añadir la suma SHA-256 a las notas
+        run: |
+          sum=$(sha256sum paquete/PDF2MD-portable-win64.zip | cut -d' ' -f1 | tr a-f A-F)
+          printf '\nSHA-256 de `PDF2MD-portable-win64.zip`: `%s`\n' "$sum" >> "notas/$TAG.md"
+      - run: >
+          gh release create "$TAG" paquete/PDF2MD-portable-win64.zip
+          --target "$GITHUB_SHA" --title "PDF2MD $TAG" --notes-file "notas/$TAG.md" --latest
